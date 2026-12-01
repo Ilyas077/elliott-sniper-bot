@@ -1,366 +1,239 @@
-import os, io, json, time, base64, requests
+import os
+import json
+import time
+import base64
+import requests
 import pandas as pd
-import numpy as np
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
+from datetime import datetime, timezone, timedelta
 
-TG_TOKEN = "".join((os.environ.get("TG_TOKEN") or "").split())
-TG_CHAT_ID = "".join((os.environ.get("TG_CHAT_ID") or "").split())
+# ================= НАСТРОЙКИ =================
+TELEGRAM_TOKEN = "".join((os.environ.get("TG_TOKEN") or "").split())
+CHAT_ID = "".join((os.environ.get("TG_CHAT_ID") or "").split())
+
 SYMBOLS = (
     "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT",
-    "LTCUSDT", "DASHUSDT", "AVAXUSDT", "UNIUSDT", "AAVEUSDT"
+    "LTCUSDT", "DASHUSDT", "AVAXUSDT", "UNIUSDT", "AAVEUSDT",
+    "SUIUSDT", "TAOUSDT"
 )
+
 STATE_FILE = "state.json"
-HEADERS = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
-TG_BASE = base64.b64decode("aHR0cHM6Ly9hcGkudGVsZWdyYW0ub3JnL2JvdA==").decode()
+ALMATY_TZ = timezone(timedelta(hours=5))
+# =============================================
+
+TG_API = base64.b64decode("aHR0cHM6Ly9hcGkudGVsZWdyYW0ub3JnL2JvdA==").decode()
+BYBIT_URL = base64.b64decode("aHR0cHM6Ly9hcGkuYnliaXQuY29tL3Y1L21hcmtldC9rbGluZQ==").decode()
 BINANCE_URL = base64.b64decode("aHR0cHM6Ly9kYXRhLWFwaS5iaW5hbmNlLnZpc2lvbi9hcGkvdjMva2xpbmVz").decode()
-OKX_URL = base64.b64decode("aHR0cHM6Ly93d3cub2t4LmNvbS9hcGkvdjUvbWFya2V0L2NhbmRsZXM=").decode()
 
 
-def wait_for_candle_close():
-    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
-        return
-    now = time.time()
-    rem = 3600 - (now % 3600)
-    if 0 < rem <= 150:
-        print(f"Ждём закрытия 1H свечи: {round(rem, 1)} сек...", flush=True)
-        time.sleep(rem + 2.0)
+def fmt_price(val: float) -> str:
+    if val >= 100:
+        return f"{val:.2f}"
+    elif val >= 1:
+        return f"{val:.4f}"
+    return f"{val:.5f}"
 
 
-def load_state():
+def load_state() -> dict:
     if os.path.exists(STATE_FILE):
         try:
             with open(STATE_FILE, "r", encoding="utf-8") as f:
-                d = json.load(f)
-            if "sent_signals" not in d:
-                d.update({"sent_signals": {}})
-            if "welcome_sent" not in d:
-                d.update({"welcome_sent": False})
-            return d
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
         except Exception:
             pass
-    return {"sent_signals": {}, "welcome_sent": False}
+    return {}
 
 
-def save_state(state):
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=2)
+def save_state(state: dict):
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"Ошибка сохранения state: {e}", flush=True)
 
 
-def send_tg(text, img_buf=None):
-    if not TG_TOKEN or not TG_CHAT_ID:
+def send_telegram(text: str):
+    if not TELEGRAM_TOKEN or not CHAT_ID:
         print("Ошибка: не заданы TG_TOKEN или TG_CHAT_ID", flush=True)
-        return False
+        return
+    url = f"{TG_API}{TELEGRAM_TOKEN}/sendMessage"
+    payload = {"chat_id": CHAT_ID, "text": text, "parse_mode": "HTML"}
     try:
-        if img_buf:
-            r = requests.post(
-                f"{TG_BASE}{TG_TOKEN}/sendPhoto",
-                data={"chat_id": TG_CHAT_ID, "caption": text, "parse_mode": "HTML"},
-                files={"photo": ("chart.png", img_buf, "image/png")},
-                timeout=15
-            )
-        else:
-            r = requests.post(
-                f"{TG_BASE}{TG_TOKEN}/sendMessage",
-                json={"chat_id": TG_CHAT_ID, "text": text, "parse_mode": "HTML"},
-                timeout=10
-            )
-        print(f"TG {r.status_code}: {r.text[:100]}", flush=True)
-        return r.status_code == 200
+        r = requests.post(url, json=payload, timeout=10)
+        print(f"TG {r.status_code}: {r.text[:80]}", flush=True)
     except Exception as e:
-        print(f"TG Err: {e}", flush=True)
-        return False
+        print(f"Ошибка отправки в Telegram: {e}", flush=True)
 
 
-def fetch_candles(symbol, interval, limit=250):
+def get_klines(symbol: str, interval: str, limit: int = 100) -> pd.DataFrame:
+    # 1. Основной источник: Bybit Linear Futures
     try:
-        r = requests.get(
+        params = {
+            "category": "linear",
+            "symbol": symbol,
+            "interval": interval,
+            "limit": limit
+        }
+        resp = requests.get(BYBIT_URL, params=params, timeout=10).json()
+        raw_list = resp.get("result", {}).get("list", [])
+        if len(raw_list) > 30:
+            rows = []
+            for item in reversed(raw_list):
+                it = iter(item)
+                rows.append({
+                    "time": int(next(it)),
+                    "open": float(next(it)),
+                    "high": float(next(it)),
+                    "low": float(next(it)),
+                    "close": float(next(it)),
+                    "volume": float(next(it))
+                })
+            return pd.DataFrame(rows)
+    except Exception as e:
+        print(f"Bybit err {symbol} ({interval}): {e}", flush=True)
+
+    # 2. Резервный источник: Binance Vision
+    try:
+        b_map = {"240": "4h", "60": "1h", "15": "15m"}
+        b_int = b_map.get(interval, "15m")
+        resp = requests.get(
             BINANCE_URL,
-            params={"symbol": symbol, "interval": interval, "limit": limit},
-            headers=HEADERS,
+            params={"symbol": symbol, "interval": b_int, "limit": limit},
             timeout=10
-        )
-        raw = r.json()
-        if r.status_code == 200 and isinstance(raw, list) and len(raw) > 50:
-            rows = list(map(lambda x: x[:6], raw))
-            df = pd.DataFrame(rows, columns=("ts", "open", "high", "low", "close", "vol"))
-            return df.astype(float)
-    except Exception as e:
-        print(f"Binance Vision err {symbol}: {e}", flush=True)
-
-    try:
-        inst_id = symbol.replace("USDT", "-USDT")
-        bar = "1H" if interval == "1h" else ("4H" if interval == "4h" else interval)
-        r = requests.get(
-            OKX_URL,
-            params={"instId": inst_id, "bar": bar, "limit": min(limit, 300)},
-            headers=HEADERS,
-            timeout=10
-        )
-        data = r.json()
-        items = data.get("data", [])
-        if r.status_code == 200 and data.get("code") == "0" and len(items) > 50:
-            rows = list(map(lambda x: x[:6], items[::-1]))
-            df = pd.DataFrame(rows, columns=("ts", "open", "high", "low", "close", "vol"))
-            return df.astype(float)
-    except Exception as e:
-        print(f"OKX err {symbol}: {e}", flush=True)
-
-    print(f"Не удалось загрузить {symbol} ({interval})", flush=True)
-    return None
-
-
-def add_ind(df):
-    for p in (9, 21, 50):
-        df.loc[:, f"ema{p}"] = df.loc[:, "close"].ewm(span=p, adjust=False).mean()
-    d = df.loc[:, "close"].diff()
-    up_ema = d.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
-    dn_ema = (-d.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean().replace(0, 1e-9)
-    df.loc[:, "rsi"] = 100 - (100 / (1 + up_ema / dn_ema))
-
-    h, l, c = df.loc[:, "high"], df.loc[:, "low"], df.loc[:, "close"]
-    tr = pd.concat((h - l, (h - c.shift()).abs(), (l - c.shift()).abs()), axis=1).max(axis=1)
-    df.loc[:, "atr"] = tr.ewm(alpha=1/14, adjust=False).mean()
-
-    up, dn = h.diff(), -l.diff()
-    pdi = 100 * pd.Series(np.where((up > dn) & (up > 0), up, 0.0), index=df.index).ewm(alpha=1/14, adjust=False).mean() / df.loc[:, "atr"].replace(0, 1e-9)
-    mdi = 100 * pd.Series(np.where((dn > up) & (dn > 0), dn, 0.0), index=df.index).ewm(alpha=1/14, adjust=False).mean() / df.loc[:, "atr"].replace(0, 1e-9)
-    df.loc[:, "adx"] = (100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, 1e-9)).ewm(alpha=1/14, adjust=False).mean()
-
-    df.loc[:, "vol_sma"] = df.loc[:, "vol"].rolling(20).mean()
+        ).json()
+        if isinstance(resp, list) and len(resp) > 30:
+            rows = []
+            for item in resp:
+                it = iter(item)def add_elder_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    """Рассчитывает EMA 13, EFI 13 и EFI 2 по формулам Элдера."""
+    df = df.copy()
+    df["ema13"] = df["close"].ewm(span=13, adjust=False).mean()
+    raw_force = (df["close"] - df["close"].shift(1)) * df["volume"]
+    df["efi13"] = raw_force.ewm(span=13, adjust=False).mean()
+    df["efi2"] = raw_force.ewm(span=2, adjust=False).mean()
     return df
 
 
-def trend_4h(r):
-    if r.get("adx") < 20:
-        return "FLAT"
-    if r.get("ema21") > r.get("ema50") and r.get("close") > r.get("ema50"):
-        return "LONG"
-    if r.get("ema21") < r.get("ema50") and r.get("close") < r.get("ema50"):
-        return "SHORT"
-    return "FLAT"
-def check_setup(cur, prv, t4h):
-    v_ok = cur.get("vol") > cur.get("vol_sma") * 0.7
-    if t4h == "LONG" and cur.get("ema9") > cur.get("ema21"):
-        in_zone = (prv.get("low") <= prv.get("ema21") * 1.003) or (cur.get("low") <= cur.get("ema21") * 1.003)
-        if in_zone and cur.get("close") > cur.get("ema50") and cur.get("close") > cur.get("ema21") and cur.get("close") > cur.get("open"):
-            if (42 <= cur.get("rsi") <= 68) and v_ok:
-                return "LONG", "PULLBACK V5"
-    if t4h == "SHORT" and cur.get("ema9") < cur.get("ema21"):
-        in_zone = (prv.get("high") >= prv.get("ema21") * 0.997) or (cur.get("high") >= cur.get("ema21") * 0.997)
-        if in_zone and cur.get("close") < cur.get("ema50") and cur.get("close") < cur.get("ema21") and cur.get("close") < cur.get("open"):
-            if (32 <= cur.get("rsi") <= 58) and v_ok:
-                return "SHORT", "PULLBACK V5"
-    return None, None
+def analyze_symbol(symbol: str, state: dict):
+    df_4h = get_klines(symbol, "240", limit=100)
+    df_1h = get_klines(symbol, "60", limit=100)
+    df_15m = get_klines(symbol, "15", limit=100)
 
+    if df_4h.empty or df_1h.empty or df_15m.empty:
+        return None, None
 
-def make_chart(df, sym, side, setup, entry, sl, tp1, tp2):
-    sub = df.tail(55).reset_index(drop=True)
-    fig, ax = plt.subplots(figsize=(9, 4.5), facecolor="#131722")
-    ax.set_facecolor("#131722")
-    for i, r in sub.iterrows():
-        col = "#089981" if r.get("close") >= r.get("open") else "#f23645"
-        ax.plot((i, i), (r.get("low"), r.get("high")), color=col, lw=1)
-        ax.bar(i, abs(r.get("close") - r.get("open")), bottom=min(r.get("open"), r.get("close")), width=0.6, color=col)
-    ax.plot(sub.index, sub.loc[:, "ema9"], color="#2962ff", lw=1.2, label="EMA 9")
-    ax.plot(sub.index, sub.loc[:, "ema21"], color="#ff9800", lw=1.2, label="EMA 21")
-    ax.plot(sub.index, sub.loc[:, "ema50"], color="#ab47bc", lw=1.2, label="EMA 50")
-    ax.axhline(entry, color="#ffffff", ls="--", lw=1, label=f"Entry {entry}")
-    ax.axhline(sl, color="#f23645", lw=1.2, label=f"SL {sl}")
-    ax.axhline(tp1, color="#089981", ls=":", lw=1.2, label=f"TP1 {tp1}")
-    ax.axhline(tp2, color="#00e676", lw=1.2, label=f"TP2 {tp2}")
-    ax.set_title(f"{sym} 1H / 4H | {side} ({setup})", color="white", fontsize=11)
-    ax.tick_params(colors="#b2b5be")
-    ax.legend(facecolor="#1e222d", labelcolor="white", loc="upper left", fontsize=8)
-    buf = io.BytesIO()
-    plt.tight_layout()
-    plt.savefig(buf, format="png", dpi=120)
-    plt.close(fig)
-    buf.seek(0)
-    return buf
+    df_4h = add_elder_indicators(df_4h)
+    df_1h = add_elder_indicators(df_1h)
+    df_15m = add_elder_indicators(df_15m)
 
+    # Берём закрытые свечи (-2 и -3), игнорируя текущую формирующуюся (-1)
+    c4_prev, c4_last = df_4h.iloc[-3], df_4h.iloc[-2]
+    c1_prev, c1_last = df_1h.iloc[-3], df_1h.iloc[-2]
+    m15_prev1, m15_last = df_15m.iloc[-3], df_15m.iloc[-2]
 
-def fmt_price(val):
-    val = float(val)
-    if val >= 100:
-        return round(val, 2)
-    elif val >= 1:
-        return round(val, 4)
-    else:
-        return float(f"{val:.6g}")
+    candle_id = f"{symbol}_{int(m15_last.get('time'))}"
 
+    # --- ЭКРАН 1 (4H) и ЭКРАН 2 (1H): Тренд ---
+    trend_4h_up = (c4_last.get("ema13") > c4_prev.get("ema13")) and (c4_last.get("efi13") > 0)
+    trend_1h_up = (c1_last.get("ema13") > c1_prev.get("ema13")) and (c1_last.get("efi13") > 0)
 
-def run_live():
-    wait_for_candle_close()
-    st = load_state()
+    trend_4h_down = (c4_last.get("ema13") < c4_prev.get("ema13")) and (c4_last.get("efi13") < 0)
+    trend_1h_down = (c1_last.get("ema13") < c1_prev.get("ema13")) and (c1_last.get("efi13") < 0)
 
-    if not st.get("welcome_sent"):
-        ok = send_tg(
-            "👋 <b>Бот Signal Bot V5 запущен и подключён!</b>\n\n"
-            "📊 Таймфреймы: <b>1H (вход) / 4H (тренд)</b>\n"
-            f"🪙 Монет в наблюдении: <b>{len(SYMBOLS)}</b>\n"
-            "🔔 Уведомления будут приходить автоматически при появлении сетапа."
+    t4_str = "UP" if trend_4h_up else ("DOWN" if trend_4h_down else "FLAT")
+    t1_str = "UP" if trend_1h_up else ("DOWN" if trend_1h_down else "FLAT")
+    short_status = f"{symbol.replace('USDT', '')} (4H:{t4_str}, 1H:{t1_str})"
+
+    # --- ЭКРАН 3 (15M): Разворот EFI 2 ---
+    efi2_turn_up = (m15_prev1.get("efi2") < 0) and (m15_last.get("efi2") > m15_prev1.get("efi2"))
+    efi2_turn_down = (m15_prev1.get("efi2") > 0) and (m15_last.get("efi2") < m15_prev1.get("efi2"))
+
+    if trend_4h_up and trend_1h_up and efi2_turn_up:
+        if candle_id in state:
+            return None, short_status
+        state.update({candle_id: int(time.time())})
+
+        entry = float(m15_last.get("high")) * 1.0005
+
+        msg = (
+            f"🟢 <b>СИГНАЛ LONG: {symbol}.P</b>\n\n"
+            f"📊 <b>3 Экрана Элдера совпали:</b>\n"
+            f"• 4H и 1H: Тренд ВВЕРХ (EMA13 растёт, EFI13 > 0)\n"
+            f"• 15M: Откат завершён, EFI 2 развернулся вверх ({round(float(m15_last.get('efi2')), 1)})\n\n"
+            f"🎯 <b>Вход (Buy Stop) выше:</b> <code>{fmt_price(entry)}</code>"
         )
-        if ok:
-            st.update({"welcome_sent": True})
-            save_state(st)
+        return msg, short_status
 
-    df_btc = fetch_candles("BTCUSDT", "4h", 250)
-    btc_t = trend_4h(add_ind(df_btc).iloc[-2]) if df_btc is not None else "FLAT"
-    print(f"Старт проверки 1H/4H. Тренд BTC (4H): {btc_t}", flush=True)
+    elif trend_4h_down and trend_1h_down and efi2_turn_down:
+        if candle_id in state:
+            return None, short_status
+        state.update({candle_id: int(time.time())})
 
-    sent_map = st.get("sent_signals", {})
-    signals_found = 0
+        entry = float(m15_last.get("low")) * 0.9995
+
+        msg = (
+            f"🔴 <b>СИГНАЛ SHORT: {symbol}.P</b>\n\n"
+            f"📊 <b>3 Экрана Элдера совпали:</b>\n"
+            f"• 4H и 1H: Тренд ВНИЗ (EMA13 падает, EFI13 < 0)\n"
+            f"• 15M: Отскок завершён, EFI 2 развернулся вниз ({round(float(m15_last.get('efi2')), 1)})\n\n"
+            f"🎯 <b>Вход (Sell Stop) ниже:</b> <code>{fmt_price(entry)}</code>"
+        )
+        return msg, short_status
+
+    return None, short_status
+
+
+def main():
+    now_str = datetime.now(ALMATY_TZ).strftime("%d.%m %H:%M")
+    is_manual = (os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch")
+
+    state = load_state()
+    now_ts = int(time.time())
+    state = {k: v for k, v in state.items() if now_ts - v < 86400}
+
+    signals = []
+    statuses = []
 
     for sym in SYMBOLS:
-        df4 = fetch_candles(sym, "4h", 250)
-        df1 = fetch_candles(sym, "1h", 200)
-        if df4 is None or df1 is None:
-            continue
-
-        df4, df1 = add_ind(df4), add_ind(df1)
-        r4, cur, prv = df4.iloc[-2], df1.iloc[-2], df1.iloc[-3]
-        t4 = trend_4h(r4)
-
-        print(f"{sym}: 4H={t4} | ADX={round(r4.get('adx'), 1)} | RSI(1H)={round(cur.get('rsi'), 1)}", flush=True)
-
-        key = f"{sym}_{int(cur.get('ts'))}"
-        if key in sent_map:
-            continue
-
-        side, setup = check_setup(cur, prv, t4)
-        if side and (sym == "BTCUSDT" or btc_t in (side, "FLAT")):
-            signals_found += 1
-            entry = fmt_price(cur.get("close"))
-            risk = float(cur.get("atr")) * 2.0
-            if side == "LONG":
-                sl = fmt_price(entry - risk)
-                tp1 = fmt_price(entry + risk)
-                tp2 = fmt_price(entry + risk * 2)
-            else:
-                sl = fmt_price(entry + risk)
-                tp1 = fmt_price(entry - risk)
-                tp2 = fmt_price(entry - risk * 2)
-
-            cap = (
-                f"{'🚀🟢' if side == 'LONG' else '🔻🔴'} <b>SIGNAL BOT V5 — {side} ({setup})</b>\n\n"
-                f"🪙 <b>#{sym}</b> (1H / 4H)\n"
-                f"💵 Entry: <code>{entry}</code>\n"
-                f"🛑 SL (2.0 ATR): <code>{sl}</code>\n"
-                f"🎯 TP1 (50%, 1R): <code>{tp1}</code>\n"
-                f"🎯 TP2 (50%, 2R): <code>{tp2}</code>\n"
-                f"📊 RSI (1H): <b>{round(cur.get('rsi'), 1)}</b> | ADX (4H): <b>{round(r4.get('adx'), 1)}</b> | BTC: {btc_t}"
-            )
-            send_tg(cap, make_chart(df1, sym, side, setup, entry, sl, tp1, tp2))
-            sent_map.update({key: side})
-
-        time.sleep(0.25)
-
-    keys = list(sent_map.keys())[-100:]
-    st.update({"sent_signals": {k: sent_map.get(k) for k in keys}})
-    save_state(st)
-    print(f"Проверка завершена. Найдено сигналов: {signals_found}", flush=True)
-
-
-def simulate_atr(mult):
-    res = []
-    per_sym = {}
-    for sym in SYMBOLS:
-        df4 = fetch_candles(sym, "4h", 500)
-        df1 = fetch_candles(sym, "1h", 1000)
-        if df4 is None or df1 is None:
-            continue
-
-        df4, df1 = add_ind(df4), add_ind(df1)
-        df4 = df4.assign(h_ts=(df4.loc[:, "ts"] // 14400000) * 14400000)
-        h_map = df4.set_index("h_ts").to_dict("index")
-
-        trade = None
-        sym_r = 0.0
-        sym_cnt = 0
-
-        for i in range(60, len(df1) - 1):
-            cur, prv = df1.iloc[i], df1.iloc[i - 1]
-            if trade is not None:
-                side, entry, sl, tp1, tp2, hit1 = trade
-                if side == "LONG":
-                    if cur.get("low") <= sl:
-                        r_val = 0.5 if hit1 else -1.0
-                        res.append(r_val)
-                        sym_r += r_val
-                        trade = None
-                    elif cur.get("high") >= tp2:
-                        r_val = 1.5
-                        res.append(r_val)
-                        sym_r += r_val
-                        trade = None
-                    elif not hit1 and cur.get("high") >= tp1:
-                        trade = (side, entry, entry, tp1, tp2, True)
-                else:
-                    if cur.get("high") >= sl:
-                        r_val = 0.5 if hit1 else -1.0
-                        res.append(r_val)
-                        sym_r += r_val
-                        trade = None
-                    elif cur.get("low") <= tp2:
-                        r_val = 1.5
-                        res.append(r_val)
-                        sym_r += r_val
-                        trade = None
-                    elif not hit1 and cur.get("low") <= tp1:
-                        trade = (side, entry, entry, tp1, tp2, True)
-            else:
-                h_ts = (int(cur.get("ts")) // 14400000) * 14400000 - 14400000
-                r4 = h_map.get(h_ts)
-                if not r4:
-                    continue
-                t4 = trend_4h(r4)
-                side, _ = check_setup(cur, prv, t4)
-                if side:
-                    entry = float(cur.get("close"))
-                    risk = float(cur.get("atr")) * mult
-                    if side == "LONG":
-                        trade = (side, entry, entry - risk, entry + risk, entry + risk * 2, False)
-                    else:
-                        trade = (side, entry, entry + risk, entry - risk, entry - risk * 2, False)
-                    sym_cnt += 1
-
-        per_sym.update({sym: (sym_cnt, round(sym_r, 2))})
+        try:
+            sig, st_txt = analyze_symbol(sym, state)
+            if sig:
+                signals.append(sig)
+            if st_txt:
+                statuses.append(st_txt)
+        except Exception as e:
+            print(f"Ошибка анализа {sym}: {e}", flush=True)
         time.sleep(0.15)
 
-    total = len(res)
-    wins = sum(1 for x in res if x > 0)
-    winrate = round((wins / total * 100), 1) if total > 0 else 0
-    total_r = round(sum(res), 2)
-    return total, wins, winrate, total_r, per_sym
+    save_state(state)
 
-
-def run_backtest():
-    print("Запуск сравнительного бэктеста 1H / 4H (40 дней)...", flush=True)
-    t2, w2, wr2, r2, sym2 = simulate_atr(2.0)
-    t15, w15, wr15, r15, sym15 = simulate_atr(1.5)
-
-    top_coins = sorted(sym2.items(), key=lambda x: x[1][1], reverse=True)
-    coins_txt = "\n".join(
-        f"• <b>{s}</b>: {cnt} сд. | <b>{r:+}R</b>" for s, (cnt, r) in top_coins
-    )
-
-    report = (
-        f"📊 <b>БЭКТЕСТ V5 (1H / 4H за 40 дней)</b>\n\n"
-        f"🛡 <b>Стоп 2.0 ATR:</b>\n"
-        f"Сделок: <b>{t2}</b> | Win Rate: <b>{wr2}%</b> | Итог: <b>{r2:+}R</b>\n\n"
-        f"⚡ <b>Стоп 1.5 ATR:</b>\n"
-        f"Сделок: <b>{t15}</b> | Win Rate: <b>{wr15}%</b> | Итог: <b>{r15:+}R</b>\n\n"
-        f"<b>По монетам (при 2.0 ATR):</b>\n{coins_txt}"
-    )
-    print(report.replace("<b>", "").replace("</b>", ""), flush=True)
-    send_tg(report)
+    if signals:
+        for s in signals:
+            send_telegram(s)
+    elif is_manual:
+        send_telegram(
+            f"ℹ️ <b>Тест «Три экрана Элдера» ({now_str} Алматы)</b>\n"
+            f"Активных точек входа сейчас нет.\n\n"
+            f"📊 <b>Тренды:</b> {', '.join(statuses)}"
+        )
+    else:
+        print(f"[{now_str}] Сигналов нет. Проверено монет: {len(statuses)}", flush=True)
 
 
 if __name__ == "__main__":
-    mode = (os.environ.get("BOT_MODE") or "live").strip().lower()
-    if mode == "backtest":
-        run_backtest()
-    else:
-        run_live()
+    main()
+
+                rows.append({
+                    "time": int(next(it)),
+                    "open": float(next(it)),
+                    "high": float(next(it)),
+                    "low": float(next(it)),
+                    "close": float(next(it)),
+                    "volume": float(next(it))
+                })
+            return pd.DataFrame(rows)
+    except Exception as e:
+        print(f"Binance backup err {symbol} ({interval}): {e}", flush=True)
+
+    return pd.DataFrame()
