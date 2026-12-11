@@ -142,7 +142,8 @@ def main():
     
     # Очищаем старые записи из памяти (старше 24 часов)
     now_ts = int(time.time())
-    state = {k: v for k, v in state.items() if now_ts - v < 86400}
+    state = {k: v for k, v in state.items() if isinstance(v, int) and now_ts - v < 86400}
+
 
     signals = []
 
