@@ -3,7 +3,6 @@ import json
 import time
 import base64
 import requests
-import pandas as pd
 from datetime import datetime, timezone, timedelta
 
 # ================= НАСТРОЙКИ =================
@@ -16,6 +15,15 @@ SYMBOLS = (
     "SUIUSDT", "TAOUSDT"
 )
 
+INTERVAL = "1h"
+MA_PERIOD = 13
+MA_TYPE = "SMA"             # Совпадает с линией MA 13 на TradingView
+
+# --- Фильтры от боковика (пилы) ---
+MIN_BREAK_PCT = 0.25        # Минимальный отрыв закрытия от MA 13 в %
+VOL_MULT = 1.15             # Объём свечи должен быть выше среднего за 10 часов в 1.15 раза
+CHECK_MA_SLOPE = True       # Сигнал только если сама линия MA 13 развернулась в сторону пробоя
+
 STATE_FILE = "state.json"
 ALMATY_TZ = timezone(timedelta(hours=5))
 # =============================================
@@ -24,14 +32,12 @@ TG_API = base64.b64decode("aHR0cHM6Ly9hcGkudGVsZWdyYW0ub3JnL2JvdA==").decode()
 BYBIT_URL = base64.b64decode("aHR0cHM6Ly9hcGkuYnliaXQuY29tL3Y1L21hcmtldC9rbGluZQ==").decode()
 BINANCE_URL = base64.b64decode("aHR0cHM6Ly9kYXRhLWFwaS5iaW5hbmNlLnZpc2lvbi9hcGkvdjMva2xpbmVz").decode()
 
-
 def fmt_price(val: float) -> str:
     if val >= 100:
         return f"{val:.2f}"
     elif val >= 1:
         return f"{val:.4f}"
     return f"{val:.5f}"
-
 
 def load_state() -> dict:
     if os.path.exists(STATE_FILE):
@@ -44,14 +50,12 @@ def load_state() -> dict:
             pass
     return {}
 
-
 def save_state(state: dict):
     try:
         with open(STATE_FILE, "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False, indent=2)
     except Exception as e:
         print(f"Ошибка сохранения state: {e}", flush=True)
-
 
 def send_telegram(text: str):
     if not TELEGRAM_TOKEN or not CHAT_ID:
@@ -63,25 +67,24 @@ def send_telegram(text: str):
         r = requests.post(url, json=payload, timeout=10)
         print(f"TG {r.status_code}: {r.text[:80]}", flush=True)
     except Exception as e:
-        print(f"Ошибка отправки в Telegram: {e}", flush=True)
+        print(f"Ошибка Telegram: {e}", flush=True)
 
-
-def get_klines(symbol: str, interval: str, limit: int = 100) -> pd.DataFrame:
-    # 1. Основной источник: Bybit Linear Futures
+def get_closed_candles(symbol: str, limit: int = 100) -> list:
+    # 1. Основной источник: Bybit Spot
     try:
         params = {
-            "category": "linear",
+            "category": "spot",
             "symbol": symbol,
-            "interval": interval,
+            "interval": "60",
             "limit": limit
         }
         resp = requests.get(BYBIT_URL, params=params, timeout=10).json()
         raw_list = resp.get("result", {}).get("list", [])
         if len(raw_list) > 30:
-            rows = []
-            for item in reversed(raw_list):
+            candles = []
+            for item in reversed(raw_list[1:]):
                 it = iter(item)
-                rows.append({
+                candles.append({
                     "time": int(next(it)),
                     "open": float(next(it)),
                     "high": float(next(it)),
@@ -89,151 +92,119 @@ def get_klines(symbol: str, interval: str, limit: int = 100) -> pd.DataFrame:
                     "close": float(next(it)),
                     "volume": float(next(it))
                 })
-            return pd.DataFrame(rows)
-    except Exception as e:
-        print(f"Bybit err {symbol} ({interval}): {e}", flush=True)
+            return candles
+    except Exception:
+        pass
 
     # 2. Резервный источник: Binance Vision
     try:
-        b_map = {"240": "4h", "60": "1h", "15": "15m"}
-        b_int = b_map.get(interval, "15m")
         resp = requests.get(
             BINANCE_URL,
-            params={"symbol": symbol, "interval": b_int, "limit": limit},
+            params={"symbol": symbol, "interval": INTERVAL, "limit": limit},
             timeout=10
         ).json()
         if isinstance(resp, list) and len(resp) > 30:
-            rows = []
-            for item in resp:
-                it = iter(item)def add_elder_indicators(df: pd.DataFrame) -> pd.DataFrame:
-    """Рассчитывает EMA 13, EFI 13 и EFI 2 по формулам Элдера."""
-    df = df.copy()
-    df["ema13"] = df["close"].ewm(span=13, adjust=False).mean()
-    raw_force = (df["close"] - df["close"].shift(1)) * df["volume"]
-    df["efi13"] = raw_force.ewm(span=13, adjust=False).mean()
-    df["efi2"] = raw_force.ewm(span=2, adjust=False).mean()
-    return df
+            candles = []
+            for item in resp[:-1]:
+                it = iter(item)
+                candles.append({
+                    "time": int(next(it)),
+                    "open": float(next(it)),
+                    "high": float(next(it)),
+                    "low": float(next(it)),
+                    "close": float(next(it)),
+                    "volume": float(next(it))
+                })
+            return candles
+    except Exception as e:
+        print(f"Ошибка загрузки {symbol}: {e}", flush=True)
 
+    return []
 
-def analyze_symbol(symbol: str, state: dict):
-    df_4h = get_klines(symbol, "240", limit=100)
-    df_1h = get_klines(symbol, "60", limit=100)
-    df_15m = get_klines(symbol, "15", limit=100)
-
-    if df_4h.empty or df_1h.empty or df_15m.empty:
-        return None, None
-
-    df_4h = add_elder_indicators(df_4h)
-    df_1h = add_elder_indicators(df_1h)
-    df_15m = add_elder_indicators(df_15m)
-
-    # Берём закрытые свечи (-2 и -3), игнорируя текущую формирующуюся (-1)
-    c4_prev, c4_last = df_4h.iloc[-3], df_4h.iloc[-2]
-    c1_prev, c1_last = df_1h.iloc[-3], df_1h.iloc[-2]
-    m15_prev1, m15_last = df_15m.iloc[-3], df_15m.iloc[-2]
-
-    candle_id = f"{symbol}_{int(m15_last.get('time'))}"
-
-    # --- ЭКРАН 1 (4H) и ЭКРАН 2 (1H): Тренд ---
-    trend_4h_up = (c4_last.get("ema13") > c4_prev.get("ema13")) and (c4_last.get("efi13") > 0)
-    trend_1h_up = (c1_last.get("ema13") > c1_prev.get("ema13")) and (c1_last.get("efi13") > 0)
-
-    trend_4h_down = (c4_last.get("ema13") < c4_prev.get("ema13")) and (c4_last.get("efi13") < 0)
-    trend_1h_down = (c1_last.get("ema13") < c1_prev.get("ema13")) and (c1_last.get("efi13") < 0)
-
-    t4_str = "UP" if trend_4h_up else ("DOWN" if trend_4h_down else "FLAT")
-    t1_str = "UP" if trend_1h_up else ("DOWN" if trend_1h_down else "FLAT")
-    short_status = f"{symbol.replace('USDT', '')} (4H:{t4_str}, 1H:{t1_str})"
-
-    # --- ЭКРАН 3 (15M): Разворот EFI 2 ---
-    efi2_turn_up = (m15_prev1.get("efi2") < 0) and (m15_last.get("efi2") > m15_prev1.get("efi2"))
-    efi2_turn_down = (m15_prev1.get("efi2") > 0) and (m15_last.get("efi2") < m15_prev1.get("efi2"))
-
-    if trend_4h_up and trend_1h_up and efi2_turn_up:
-        if candle_id in state:
-            return None, short_status
-        state.update({candle_id: int(time.time())})
-
-        entry = float(m15_last.get("high")) * 1.0005
-
-        msg = (
-            f"🟢 <b>СИГНАЛ LONG: {symbol}.P</b>\n\n"
-            f"📊 <b>3 Экрана Элдера совпали:</b>\n"
-            f"• 4H и 1H: Тренд ВВЕРХ (EMA13 растёт, EFI13 > 0)\n"
-            f"• 15M: Откат завершён, EFI 2 развернулся вверх ({round(float(m15_last.get('efi2')), 1)})\n\n"
-            f"🎯 <b>Вход (Buy Stop) выше:</b> <code>{fmt_price(entry)}</code>"
-        )
-        return msg, short_status
-
-    elif trend_4h_down and trend_1h_down and efi2_turn_down:
-        if candle_id in state:
-            return None, short_status
-        state.update({candle_id: int(time.time())})
-
-        entry = float(m15_last.get("low")) * 0.9995
-
-        msg = (
-            f"🔴 <b>СИГНАЛ SHORT: {symbol}.P</b>\n\n"
-            f"📊 <b>3 Экрана Элдера совпали:</b>\n"
-            f"• 4H и 1H: Тренд ВНИЗ (EMA13 падает, EFI13 < 0)\n"
-            f"• 15M: Отскок завершён, EFI 2 развернулся вниз ({round(float(m15_last.get('efi2')), 1)})\n\n"
-            f"🎯 <b>Вход (Sell Stop) ниже:</b> <code>{fmt_price(entry)}</code>"
-        )
-        return msg, short_status
-
-    return None, short_status
-
+def calc_ma_series(closes: list, period: int, ma_type: str) -> list:
+    n = len(closes)
+    res = [0.0] * n
+    if ma_type.upper() == "SMA":
+        for i in range(period - 1, n):
+            res[i] = sum(closes[i - period + 1 : i + 1]) / period
+    else:
+        k = 2.0 / (period + 1)
+        ema = sum(closes[:period]) / period
+        res[period - 1] = ema
+        for i in range(period, n):
+            ema = closes[i] * k + ema * (1.0 - k)
+            res[i] = ema
+    return res
 
 def main():
     now_str = datetime.now(ALMATY_TZ).strftime("%d.%m %H:%M")
-    is_manual = (os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch")
-
     state = load_state()
+    
+    # Очищаем старые записи из памяти (старше 24 часов)
     now_ts = int(time.time())
     state = {k: v for k, v in state.items() if now_ts - v < 86400}
 
     signals = []
-    statuses = []
 
     for sym in SYMBOLS:
-        try:
-            sig, st_txt = analyze_symbol(sym, state)
-            if sig:
-                signals.append(sig)
-            if st_txt:
-                statuses.append(st_txt)
-        except Exception as e:
-            print(f"Ошибка анализа {sym}: {e}", flush=True)
-        time.sleep(0.15)
+        candles = get_closed_candles(sym, limit=100)
+        if len(candles) < MA_PERIOD + 15:
+            continue
+
+        closes = [c["close"] for c in candles]
+        ma_vals = calc_ma_series(closes, MA_PERIOD, MA_TYPE)
+
+        prev_c, last_c = candles[-2], candles[-1]
+        prev_close, last_close = prev_c["close"], last_c["close"]
+        prev_ma, last_ma = ma_vals[-2], ma_vals[-1]
+
+        avg_vol = sum(c["volume"] for c in candles[-11:-1]) / 10.0
+        vol_ratio = round(last_c["volume"] / avg_vol, 2) if avg_vol > 0 else 0.0
+        vol_ok = vol_ratio >= VOL_MULT
+
+        diff_pct = round(((last_close - last_ma) / last_ma) * 100, 2)
+        sign = "+" if diff_pct > 0 else ""
+
+        slope_up = (last_ma > prev_ma) if CHECK_MA_SLOPE else True
+        slope_down = (last_ma < prev_ma) if CHECK_MA_SLOPE else True
+
+        cross_up = (prev_close <= prev_ma) and (last_close > last_ma) and (diff_pct >= MIN_BREAK_PCT) and slope_up and vol_ok
+        cross_down = (prev_close >= prev_ma) and (last_close < last_ma) and (abs(diff_pct) >= MIN_BREAK_PCT) and slope_down and vol_ok
+
+        candle_key = f"{sym}_{last_c['time']}"
+
+        if cross_up and candle_key not in state:
+            state[candle_key] = now_ts
+            card = (
+                f"🟢 <b>{sym} — ПРОБОЙ ВВЕРХ</b>\n"
+                f"💰 Закрытие: <code>{fmt_price(last_close)}</code> | MA{MA_PERIOD}: <code>{fmt_price(last_ma)}</code> ({sign}{diff_pct}%)\n"
+                f"📊 Объём: <b>{vol_ratio}x</b>"
+            )
+            signals.append(card)
+            print(f"[{now_str}] {sym}: Сигнал UP", flush=True)
+
+        elif cross_down and candle_key not in state:
+            state[candle_key] = now_ts
+            card = (
+                f"🔴 <b>{sym} — ПРОБОЙ ВНИЗ</b>\n"
+                f"💰 Закрытие: <code>{fmt_price(last_close)}</code> | MA{MA_PERIOD}: <code>{fmt_price(last_ma)}</code> ({sign}{diff_pct}%)\n"
+                f"📊 Объём: <b>{vol_ratio}x</b>"
+            )
+            signals.append(card)
+            print(f"[{now_str}] {sym}: Сигнал DOWN", flush=True)
+        else:
+            pos = "ВЫШЕ" if last_close > last_ma else "НИЖЕ"
+            print(f"[{now_str}] {sym}: тихо ({pos} MA{MA_PERIOD}, {sign}{diff_pct}%, vol {vol_ratio}x)", flush=True)
+
+        time.sleep(0.15)  # Небольшая пауза между запросами к бирже
 
     save_state(state)
 
     if signals:
-        for s in signals:
-            send_telegram(s)
-    elif is_manual:
-        send_telegram(
-            f"ℹ️ <b>Тест «Три экрана Элдера» ({now_str} Алматы)</b>\n"
-            f"Активных точек входа сейчас нет.\n\n"
-            f"📊 <b>Тренды:</b> {', '.join(statuses)}"
-        )
+        header = f"⚡️ <b>СИГНАЛЫ MA {MA_PERIOD} (1H) | {now_str}</b>\n\n"
+        send_telegram(header + "\n\n".join(signals))
     else:
-        print(f"[{now_str}] Сигналов нет. Проверено монет: {len(statuses)}", flush=True)
-
+        print(f"[{now_str}] Пробоев по 12 монетам нет.", flush=True)
 
 if __name__ == "__main__":
     main()
-
-                rows.append({
-                    "time": int(next(it)),
-                    "open": float(next(it)),
-                    "high": float(next(it)),
-                    "low": float(next(it)),
-                    "close": float(next(it)),
-                    "volume": float(next(it))
-                })
-            return pd.DataFrame(rows)
-    except Exception as e:
-        print(f"Binance backup err {symbol} ({interval}): {e}", flush=True)
-
-    return pd.DataFrame()
