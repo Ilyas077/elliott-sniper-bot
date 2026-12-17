@@ -200,11 +200,10 @@ def analyze_symbol(symbol: str, state: dict):
 
 def main():
     now_str = datetime.now(ALMATY_TZ).strftime("%d.%m %H:%M")
-    is_manual = (os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch")
 
     state = load_state()
     now_ts = int(time.time())
-    state = {k: v for k, v in state.items() if now_ts - v < 86400}
+    state = {k: v for k, v in state.items() if isinstance(v, int) and now_ts - v < 86400}
 
     signals = []
     statuses = []
@@ -225,15 +224,10 @@ def main():
     if signals:
         for s in signals:
             send_telegram(s)
-    elif is_manual:
-        send_telegram(
-            f"ℹ️ <b>Тест «Три экрана Элдера» ({now_str} Алматы)</b>\n"
-            f"Активных точек входа сейчас нет.\n\n"
-            f"📊 <b>Тренды:</b> {', '.join(statuses)}"
-        )
     else:
-        print(f"[{now_str}] Сигналов нет. Проверено монет: {len(statuses)}", flush=True)
+        print(f"[{now_str}] Сигналов нет. Тренды: {', '.join(statuses)}", flush=True)
 
 
 if __name__ == "__main__":
     main()
+
