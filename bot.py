@@ -5,39 +5,57 @@ import base64
 import requests
 from datetime import datetime, timezone, timedelta
 
-# ================= НАСТРОЙКИ ДЕПОЗИТА И РИСКА =================
+# ================= НАСТРОЙКИ ПОД ПРОП-СЧЁТ HASH HEDGE ($10 000) =================
 TELEGRAM_TOKEN = "".join((os.environ.get("TG_TOKEN") or "").split())
 CHAT_ID = "".join((os.environ.get("TG_CHAT_ID") or "").split())
 
-DEPOSIT_USDT = 10000.0      # Твой депозит в USDT
-RISK_PCT = 0.5              # Безопасный риск 0.5% на сделку (50$ при 10 000$ или 500$ при 100 000$)
+DEPOSIT_USDT = 10000.0          # Размер счёта Hash Hedge ($10 000)
+RISK_PCT = 0.25                 # Безопасный риск $25 на сделку
+MAX_SIGNALS_PER_SESSION = 3     # Максимум 3 сделки на Европу и 3 на Америку
 
-# 1. Настройки дневного окна ЕВРОПА (12:00 - 16:00 Алматы) -> вынос Азии (05:00 - 12:00)
+# None = каждая монета использует свой индивидуальный RR из таблицы ниже
+FORCE_RR = None
+
+HOLIDAYS = (
+    (12, 25),  # Рождество
+    (1, 1),    # Новый год
+)
+
+# 1. Дневное окно ЕВРОПА (12:00 - 16:00 Алматы) -> вынос Азии (05:00 - 12:00)
 # (min_pct, max_pct, rr, use_ema200, use_vol)
 EU_CONFIG = {
-    "BNBUSDT":  (0.4, 2.5, 3.0, False, False),
+    "ENAUSDT":  (0.8, 4.5, 2.5, False, False),  # Смягчили с 3.0 до 2.5
+    "BNBUSDT":  (0.4, 2.5, 2.5, False, False),  # Смягчили с 3.0 до 2.5
     "SUIUSDT":  (0.6, 3.5, 1.5, False, False),
     "UNIUSDT":  (0.6, 3.5, 2.0, False, True),
     "AAVEUSDT": (0.8, 4.5, 1.5, False, False),
-    "ETHUSDT":  (0.8, 4.5, 3.0, True,  False),
-    "LINKUSDT": (0.4, 2.5, 3.0, True,  False),
+    "ETHUSDT":  (0.8, 4.5, 2.5, True,  False),  # Смягчили с 3.0 до 2.5
+    "LDOUSDT":  (0.6, 3.5, 2.0, False, True),
+    "ICPUSDT":  (0.6, 3.5, 2.5, True,  False),
+    "INJUSDT":  (0.6, 3.5, 2.5, False, True),
     "SOLUSDT":  (0.8, 4.5, 1.5, True,  False),
     "BTCUSDT":  (0.8, 4.5, 1.5, True,  False),
+    "JTOUSDT":  (0.6, 3.5, 1.5, False, True),
 }
 
-# 2. Настройки вечернего окна АМЕРИКА (18:00 - 22:00 Алматы) -> вынос Европы (12:00 - 18:00)
+# 2. Вечернее окно АМЕРИКА (18:00 - 22:00 Алматы) -> вынос Европы (12:00 - 18:00)
 US_CONFIG = {
-    "SOLUSDT":  (0.4, 2.5, 1.5, True, True),
-    "LTCUSDT":  (0.4, 2.5, 3.0, True, True),
-    "DASHUSDT": (0.8, 4.5, 1.5, True, False),
-    "SUIUSDT":  (0.4, 2.5, 2.5, True, True),
-    "TAOUSDT":  (0.8, 4.5, 3.0, True, True),
-    "UNIUSDT":  (0.8, 4.5, 1.5, True, True),
+    "LDOUSDT":  (0.4, 2.5, 2.5, False, True),   # Смягчили с 3.0 до 2.5
+    "ZECUSDT":  (0.8, 4.5, 2.5, False, True),   # Смягчили с 3.0 до 2.5
+    "JTOUSDT":  (0.6, 3.5, 2.0, True,  False),
+    "SOLUSDT":  (0.4, 2.5, 1.5, True,  True),
+    "LTCUSDT":  (0.4, 2.5, 2.5, True,  True),   # Смягчили с 3.0 до 2.5
+    "TIAUSDT":  (0.6, 3.5, 2.0, False, True),
+    "DASHUSDT": (0.8, 4.5, 1.5, True,  False),
+    "JUPUSDT":  (0.8, 4.5, 2.0, True,  True),
+    "SUIUSDT":  (0.4, 2.5, 2.5, True,  True),
+    "TAOUSDT":  (0.8, 4.5, 2.5, True,  True),   # Смягчили с 3.0 до 2.5
+    "ICPUSDT":  (0.4, 2.5, 2.0, True,  False),
 }
 
 STATE_FILE = "state.json"
 ALMATY_TZ = timezone(timedelta(hours=5))
-# ============================================================
+# ==============================================================================
 
 TG_API = base64.b64decode("aHR0cHM6Ly9hcGkudGVsZWdyYW0ub3JnL2JvdA==").decode()
 BINANCE_URL = base64.b64decode("aHR0cHM6Ly9kYXRhLWFwaS5iaW5hbmNlLnZpc2lvbi9hcGkvdjMva2xpbmVz").decode()
@@ -130,11 +148,16 @@ def main():
     now_alm = datetime.now(ALMATY_TZ)
     today_utc = now_utc.strftime("%Y-%m-%d")
     time_str = now_alm.strftime("%d.%m %H:%M")
+
+    if now_alm.weekday() >= 5:
+        print(f"[{time_str}] Выходной день. Спим до понедельника.", flush=True)
+        return
+    if (now_alm.month, now_alm.day) in HOLIDAYS:
+        print(f"[{time_str}] Праздничный день на западных биржах. Пропускаем.", flush=True)
+        return
+
     hr_utc = now_utc.hour
 
-    # Определяем активную сессию:
-    # 07..10 UTC = 12:00..16:00 Алматы (Европа -> вынос Азии 00..07 UTC)
-    # 13..16 UTC = 18:00..22:00 Алматы (Америка -> вынос Европы 07..13 UTC)
     if 7 <= hr_utc < 11:
         sess_tag = "EU"
         sess_title = "ЕВРОПА (вынос Азии)"
@@ -154,11 +177,23 @@ def main():
         return
 
     state = load_state()
+    sess_prefix = f"{sess_tag}_"
+    already_sent_today = sum(1 for k in state.keys() if k.startswith(sess_prefix) and k.endswith(today_utc))
+
+    if already_sent_today >= MAX_SIGNALS_PER_SESSION:
+        print(f"[{time_str}] Достигнут дневной лимит сессии ({MAX_SIGNALS_PER_SESSION} сигнала). Защита Hash Hedge.", flush=True)
+        return
+
     risk_usdt = DEPOSIT_USDT * (RISK_PCT / 100.0)
     signals = []
 
     for sym, cfg in cfg_map.items():
-        min_pct, max_pct, rr, use_ema, use_vol = cfg
+        if already_sent_today + len(signals) >= MAX_SIGNALS_PER_SESSION:
+            break
+
+        min_pct, max_pct, best_rr, use_ema, use_vol = cfg
+        rr = float(FORCE_RR) if FORCE_RR is not None else float(best_rr)
+
         day_key = f"{sess_tag}_{sym}_{today_utc}"
         if day_key in state:
             continue
@@ -184,7 +219,6 @@ def main():
         rng_pct = round(((box_high - box_low) / box_low) * 100.0, 2)
 
         if not (min_pct <= rng_pct <= max_pct):
-            print(f"[{time_str}] {sym}: коридор {rng_pct}% вне фильтра ({min_pct}-{max_pct}%)", flush=True)
             continue
 
         swept_high = any(c.get("high") > box_high for c in trade_box)
@@ -197,7 +231,6 @@ def main():
         up_ok = (c > ema200) if use_ema else True
         dn_ok = (c < ema200) if use_ema else True
 
-        # 1. Ложный вынос верха -> SHORT
         if swept_high and c < box_high and c < o and dn_ok and vol_ok:
             state.update({day_key: "SHORT"})
             entry = c
@@ -207,18 +240,18 @@ def main():
                 tp = entry - risk_per_coin * rr
                 pos_coins = round(risk_usdt / risk_per_coin, 3)
                 pos_usdt = round(pos_coins * entry, 1)
+                profit_usdt = round(risk_usdt * rr, 1)
                 card = (
                     f"🔴🎯 <b>{sess_tag} SWEEP SHORT — {sym}.P (15M)</b>\n\n"
                     f"📦 {range_label}: <code>{fmt_price(box_low)}</code> — <code>{fmt_price(box_high)}</code> ({rng_pct}%)\n"
                     f"🪝 Снятие ликвидности сверху + возврат в диапазон\n\n"
                     f"💰 Вход: <code>{fmt_price(entry)}</code>\n"
-                    f"🛑 Стоп-лосс: <code>{fmt_price(sl)}</code>\n"
-                    f"🎯 Тейк-профит (1:{rr}): <code>{fmt_price(tp)}</code>\n"
-                    f"⚖️ Объём на риск {int(risk_usdt)}$ ({RISK_PCT}%): <b>{pos_coins} {sym.replace('USDT', '')}</b> (~{pos_usdt}$)"
+                    f"🛑 Стоп-лосс: <code>{fmt_price(sl)}</code> (-{risk_usdt}$)\n"
+                    f"🎯 Тейк-профит (1:{rr}): <code>{fmt_price(tp)}</code> (+{profit_usdt}$)\n"
+                    f"⚖️ Объём: <b>{pos_coins} {sym.replace('USDT', '')}</b> (~{pos_usdt}$)"
                 )
                 signals.append(card)
 
-        # 2. Ложный вынос низа -> LONG
         elif swept_low and c > box_low and c > o and up_ok and vol_ok:
             state.update({day_key: "LONG"})
             entry = c
@@ -228,26 +261,25 @@ def main():
                 tp = entry + risk_per_coin * rr
                 pos_coins = round(risk_usdt / risk_per_coin, 3)
                 pos_usdt = round(pos_coins * entry, 1)
+                profit_usdt = round(risk_usdt * rr, 1)
                 card = (
                     f"🟢🎯 <b>{sess_tag} SWEEP LONG — {sym}.P (15M)</b>\n\n"
                     f"📦 {range_label}: <code>{fmt_price(box_low)}</code> — <code>{fmt_price(box_high)}</code> ({rng_pct}%)\n"
                     f"🪝 Снятие ликвидности снизу + возврат в диапазон\n\n"
                     f"💰 Вход: <code>{fmt_price(entry)}</code>\n"
-                    f"🛑 Стоп-лосс: <code>{fmt_price(sl)}</code>\n"
-                    f"🎯 Тейк-профит (1:{rr}): <code>{fmt_price(tp)}</code>\n"
-                    f"⚖️ Объём на риск {int(risk_usdt)}$ ({RISK_PCT}%): <b>{pos_coins} {sym.replace('USDT', '')}</b> (~{pos_usdt}$)"
+                    f"🛑 Стоп-лосс: <code>{fmt_price(sl)}</code> (-{risk_usdt}$)\n"
+                    f"🎯 Тейк-профит (1:{rr}): <code>{fmt_price(tp)}</code> (+{profit_usdt}$)\n"
+                    f"⚖️ Объём: <b>{pos_coins} {sym.replace('USDT', '')}</b> (~{pos_usdt}$)"
                 )
                 signals.append(card)
-        else:
-            print(f"[{time_str}] {sym}: коридор {rng_pct}%, ждём вынос/возврат", flush=True)
 
         time.sleep(0.15)
 
-    keys = list(state.keys())[-60:]
+    keys = list(state.keys())[-80:]
     save_state({k: state.get(k) for k in keys})
 
     if signals:
-        header = f"🏛 <b>СЕССИЯ {sess_title} | {time_str} Алматы</b>\n\n"
+        header = f"🏛 <b>HASH HEDGE | {sess_title} ({time_str})</b>\n\n"
         send_telegram(header + "\n\n".join(signals))
 
 if __name__ == "__main__":
