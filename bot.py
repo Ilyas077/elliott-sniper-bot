@@ -13,6 +13,10 @@ DEPOSIT_USDT = 10000.0          # Размер счёта Hash Hedge ($10 000)
 RISK_PCT = 0.25                 # Безопасный риск $25 на сделку
 MAX_SIGNALS_PER_SESSION = 3     # Максимум 3 сделки на Европу и 3 на Америку
 
+# Победитель годового теста — фильтр ширины стопа (макс. просадка всего -$466.2):
+MIN_SL_PCT = 0.45               # Отсекает тиковый шум (< 0.45%)
+MAX_SL_PCT = 1.60               # Отсекает зависание сделок (> 1.60%)
+
 # None = каждая монета использует свой индивидуальный RR из таблицы ниже
 FORCE_RR = None
 
@@ -24,12 +28,12 @@ HOLIDAYS = (
 # 1. Дневное окно ЕВРОПА (12:00 - 16:00 Алматы) -> вынос Азии (05:00 - 12:00)
 # (min_pct, max_pct, rr, use_ema200, use_vol)
 EU_CONFIG = {
-    "ENAUSDT":  (0.8, 4.5, 2.5, False, False),  # Смягчили с 3.0 до 2.5
-    "BNBUSDT":  (0.4, 2.5, 2.5, False, False),  # Смягчили с 3.0 до 2.5
+    "ENAUSDT":  (0.8, 4.5, 2.5, False, False),
+    "BNBUSDT":  (0.4, 2.5, 2.5, False, False),
     "SUIUSDT":  (0.6, 3.5, 1.5, False, False),
     "UNIUSDT":  (0.6, 3.5, 2.0, False, True),
     "AAVEUSDT": (0.8, 4.5, 1.5, False, False),
-    "ETHUSDT":  (0.8, 4.5, 2.5, True,  False),  # Смягчили с 3.0 до 2.5
+    "ETHUSDT":  (0.8, 4.5, 2.5, True,  False),
     "LDOUSDT":  (0.6, 3.5, 2.0, False, True),
     "ICPUSDT":  (0.6, 3.5, 2.5, True,  False),
     "INJUSDT":  (0.6, 3.5, 2.5, False, True),
@@ -40,16 +44,16 @@ EU_CONFIG = {
 
 # 2. Вечернее окно АМЕРИКА (18:00 - 22:00 Алматы) -> вынос Европы (12:00 - 18:00)
 US_CONFIG = {
-    "LDOUSDT":  (0.4, 2.5, 2.5, False, True),   # Смягчили с 3.0 до 2.5
-    "ZECUSDT":  (0.8, 4.5, 2.5, False, True),   # Смягчили с 3.0 до 2.5
+    "LDOUSDT":  (0.4, 2.5, 2.5, False, True),
+    "ZECUSDT":  (0.8, 4.5, 2.5, False, True),
     "JTOUSDT":  (0.6, 3.5, 2.0, True,  False),
     "SOLUSDT":  (0.4, 2.5, 1.5, True,  True),
-    "LTCUSDT":  (0.4, 2.5, 2.5, True,  True),   # Смягчили с 3.0 до 2.5
+    "LTCUSDT":  (0.4, 2.5, 2.5, True,  True),
     "TIAUSDT":  (0.6, 3.5, 2.0, False, True),
     "DASHUSDT": (0.8, 4.5, 1.5, True,  False),
     "JUPUSDT":  (0.8, 4.5, 2.0, True,  True),
     "SUIUSDT":  (0.4, 2.5, 2.5, True,  True),
-    "TAOUSDT":  (0.8, 4.5, 2.5, True,  True),   # Смягчили с 3.0 до 2.5
+    "TAOUSDT":  (0.8, 4.5, 2.5, True,  True),
     "ICPUSDT":  (0.4, 2.5, 2.0, True,  False),
 }
 
@@ -232,46 +236,56 @@ def main():
         dn_ok = (c < ema200) if use_ema else True
 
         if swept_high and c < box_high and c < o and dn_ok and vol_ok:
-            state.update({day_key: "SHORT"})
             entry = c
             sl = box_high * 1.002
             risk_per_coin = sl - entry
-            if risk_per_coin > 0:
-                tp = entry - risk_per_coin * rr
-                pos_coins = round(risk_usdt / risk_per_coin, 3)
-                pos_usdt = round(pos_coins * entry, 1)
-                profit_usdt = round(risk_usdt * rr, 1)
-                card = (
-                    f"🔴🎯 <b>{sess_tag} SWEEP SHORT — {sym}.P (15M)</b>\n\n"
-                    f"📦 {range_label}: <code>{fmt_price(box_low)}</code> — <code>{fmt_price(box_high)}</code> ({rng_pct}%)\n"
-                    f"🪝 Снятие ликвидности сверху + возврат в диапазон\n\n"
-                    f"💰 Вход: <code>{fmt_price(entry)}</code>\n"
-                    f"🛑 Стоп-лосс: <code>{fmt_price(sl)}</code> (-{risk_usdt}$)\n"
-                    f"🎯 Тейк-профит (1:{rr}): <code>{fmt_price(tp)}</code> (+{profit_usdt}$)\n"
-                    f"⚖️ Объём: <b>{pos_coins} {sym.replace('USDT', '')}</b> (~{pos_usdt}$)"
-                )
-                signals.append(card)
+            sl_pct = round((risk_per_coin / entry) * 100.0, 2)
+
+            if not (MIN_SL_PCT <= sl_pct <= MAX_SL_PCT):
+                print(f"[{time_str}] {sym}: SHORT отклонён из-за стопа {sl_pct}% (норма {MIN_SL_PCT}-{MAX_SL_PCT}%)", flush=True)
+                continue
+
+            state.update({day_key: "SHORT"})
+            tp = entry - risk_per_coin * rr
+            pos_coins = round(risk_usdt / risk_per_coin, 3)
+            pos_usdt = round(pos_coins * entry, 1)
+            profit_usdt = round(risk_usdt * rr, 1)
+            card = (
+                f"🔴🎯 <b>{sess_tag} SWEEP SHORT — {sym}.P (15M)</b>\n\n"
+                f"📦 {range_label}: <code>{fmt_price(box_low)}</code> — <code>{fmt_price(box_high)}</code> ({rng_pct}%)\n"
+                f"🪝 Снятие ликвидности сверху + возврат в диапазон\n\n"
+                f"💰 Вход: <code>{fmt_price(entry)}</code>\n"
+                f"🛑 Стоп-лосс: <code>{fmt_price(sl)}</code> (-{risk_usdt}$ | {sl_pct}%)\n"
+                f"🎯 Тейк-профит (1:{rr}): <code>{fmt_price(tp)}</code> (+{profit_usdt}$)\n"
+                f"⚖️ Объём: <b>{pos_coins} {sym.replace('USDT', '')}</b> (~{pos_usdt}$)"
+            )
+            signals.append(card)
 
         elif swept_low and c > box_low and c > o and up_ok and vol_ok:
-            state.update({day_key: "LONG"})
             entry = c
             sl = box_low * 0.998
             risk_per_coin = entry - sl
-            if risk_per_coin > 0:
-                tp = entry + risk_per_coin * rr
-                pos_coins = round(risk_usdt / risk_per_coin, 3)
-                pos_usdt = round(pos_coins * entry, 1)
-                profit_usdt = round(risk_usdt * rr, 1)
-                card = (
-                    f"🟢🎯 <b>{sess_tag} SWEEP LONG — {sym}.P (15M)</b>\n\n"
-                    f"📦 {range_label}: <code>{fmt_price(box_low)}</code> — <code>{fmt_price(box_high)}</code> ({rng_pct}%)\n"
-                    f"🪝 Снятие ликвидности снизу + возврат в диапазон\n\n"
-                    f"💰 Вход: <code>{fmt_price(entry)}</code>\n"
-                    f"🛑 Стоп-лосс: <code>{fmt_price(sl)}</code> (-{risk_usdt}$)\n"
-                    f"🎯 Тейк-профит (1:{rr}): <code>{fmt_price(tp)}</code> (+{profit_usdt}$)\n"
-                    f"⚖️ Объём: <b>{pos_coins} {sym.replace('USDT', '')}</b> (~{pos_usdt}$)"
-                )
-                signals.append(card)
+            sl_pct = round((risk_per_coin / entry) * 100.0, 2)
+
+            if not (MIN_SL_PCT <= sl_pct <= MAX_SL_PCT):
+                print(f"[{time_str}] {sym}: LONG отклонён из-за стопа {sl_pct}% (норма {MIN_SL_PCT}-{MAX_SL_PCT}%)", flush=True)
+                continue
+
+            state.update({day_key: "LONG"})
+            tp = entry + risk_per_coin * rr
+            pos_coins = round(risk_usdt / risk_per_coin, 3)
+            pos_usdt = round(pos_coins * entry, 1)
+            profit_usdt = round(risk_usdt * rr, 1)
+            card = (
+                f"🟢🎯 <b>{sess_tag} SWEEP LONG — {sym}.P (15M)</b>\n\n"
+                f"📦 {range_label}: <code>{fmt_price(box_low)}</code> — <code>{fmt_price(box_high)}</code> ({rng_pct}%)\n"
+                f"🪝 Снятие ликвидности снизу + возврат в диапазон\n\n"
+                f"💰 Вход: <code>{fmt_price(entry)}</code>\n"
+                f"🛑 Стоп-лосс: <code>{fmt_price(sl)}</code> (-{risk_usdt}$ | {sl_pct}%)\n"
+                f"🎯 Тейк-профит (1:{rr}): <code>{fmt_price(tp)}</code> (+{profit_usdt}$)\n"
+                f"⚖️ Объём: <b>{pos_coins} {sym.replace('USDT', '')}</b> (~{pos_usdt}$)"
+            )
+            signals.append(card)
 
         time.sleep(0.15)
 
