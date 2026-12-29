@@ -293,7 +293,8 @@ def main():
     save_state({k: state.get(k) for k in keys})
 
     if signals:
-        header = f"🏛 <b>HASH HEDGE | {sess_title} ({time_str})</b>\n\n"
+        header = f"🎯 <b>БОТ №1: РАЗВОРОТ СЕССИИ ({sess_title}) | {time_str}</b>\n👉 <i>Действие: вход по рынку в разворот диапазона</i>\n\n"
+
         send_telegram(header + "\n\n".join(signals))
 
 if __name__ == "__main__":
